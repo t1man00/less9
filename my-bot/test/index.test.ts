@@ -144,6 +144,26 @@ describe("с секретом", () => {
 		await vi.waitFor(() => expect(sentTexts()[1]).toBe("🌤 Астана: -7.5 °C, ветер 12 км/ч"));
 	});
 
+	it.each([
+		["нет поля city", '{"town":"Астана"}'],
+		["не JSON", "не json"],
+		["null", "null"],
+		["city не строка", '{"city":123}'],
+		["city пустой", '{"city":""}'],
+	])("в KV лежит мусор (%s): бот не падает и просит /city", async (_name, value) => {
+		await testEnv.CITY_KV.put("106", value);
+		await sendUpdate(message("/weather", 106));
+		await vi.waitFor(() => expect(sentTexts()).toEqual(["Напиши /city и свой город"]));
+	});
+
+	it("после мусора в KV команда /city всё чинит", async () => {
+		await testEnv.CITY_KV.put("107", "не json");
+		await sendUpdate(message("/city Астана", 107));
+		await vi.waitFor(() => expect(sentTexts()).toHaveLength(1));
+		await sendUpdate(message("/weather", 107));
+		await vi.waitFor(() => expect(sentTexts()[1]).toBe("🌤 Астана: -7.5 °C, ветер 12 км/ч"));
+	});
+
 	it("город одного чата не виден другому", async () => {
 		await sendUpdate(message("/city Москва", 104));
 		await vi.waitFor(() => expect(sentTexts()).toHaveLength(1));

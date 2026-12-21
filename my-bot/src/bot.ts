@@ -39,7 +39,15 @@ const MAX_CITY_LENGTH = 100;
 const NO_CITY = "Напиши /city и свой город";
 
 async function loadSettings(bot: BotContext, chatId: number): Promise<ChatSettings | null> {
-	const settings = await bot.memory.get<Partial<ChatSettings>>(String(chatId), "json");
+	// В KV может лежать что угодно: не JSON, пустое значение, объект без поля city.
+	// Любую порчу считаем «города нет», чтобы бот попросил /city, а не молчал.
+	// В лог идёт только факт порчи: без ключа (это id чата) и без содержимого.
+	const settings = await bot.memory
+		.get<Partial<ChatSettings> | null>(String(chatId), "json")
+		.catch(() => {
+			console.warn({ event: "settings_invalid" });
+			return null;
+		});
 	return typeof settings?.city === "string" && settings.city ? { city: settings.city } : null;
 }
 

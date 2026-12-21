@@ -61,6 +61,14 @@ function sentTexts(): string[] {
 	return calls.filter((c) => c.method === "sendMessage").map((c) => String(c.body.text));
 }
 
+// Отправляет сообщение боту и возвращает его ответ
+async function say(text: string, chatId: number): Promise<string> {
+	const before = sentTexts().length;
+	await sendUpdate(message(text, chatId));
+	await vi.waitFor(() => expect(sentTexts()).toHaveLength(before + 1));
+	return sentTexts().at(-1) ?? "";
+}
+
 beforeEach(() => {
 	calls = [];
 	vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => fakeFetch(input, init));
@@ -162,6 +170,70 @@ describe("с секретом", () => {
 		await vi.waitFor(() => expect(sentTexts()).toHaveLength(1));
 		await sendUpdate(message("/weather", 107));
 		await vi.waitFor(() => expect(sentTexts()[1]).toBe("🌤 Астана: -7.5 °C, ветер 12 км/ч"));
+	});
+
+	it("/age, /country и /sex сохраняют поля и не стирают друг друга", async () => {
+		expect(await say("/city Астана", 201)).toContain("Запомнил город: Астана");
+		expect(await say("/age 25", 201)).toBe("Запомнил возраст: 25.");
+		expect(await say("/country  Казахстан", 201)).toBe("Запомнил страну: Казахстан.");
+		expect(await say("/sex Ж", 201)).toBe("Запомнил пол: ж.");
+		expect(await testEnv.CITY_KV.get("201", "json")).toEqual({
+			city: "Астана",
+			age: 25,
+			country: "Казахстан",
+			sex: "ж",
+		});
+	});
+
+	it.each(["abc", "0", "121", "25.5", "-3", "1e2"])(
+		"/age %s отклоняется и ничего не записывает",
+		async (value) => {
+			expect(await say(`/age ${value}`, 202)).toBe("Возраст — целое число от 1 до 120");
+			expect(await testEnv.CITY_KV.get("202")).toBeNull();
+		},
+	);
+
+	it("/sex принимает только м или ж", async () => {
+		expect(await say("/sex x", 203)).toBe("Допустимо только «м» или «ж»");
+		expect(await testEnv.CITY_KV.get("203")).toBeNull();
+	});
+
+	it("команды без значения подсказывают, что написать", async () => {
+		expect(await say("/age", 204)).toContain("/age 25");
+		expect(await say("/country", 204)).toContain("/country");
+		expect(await say("/sex", 204)).toContain("/sex м");
+		expect(await testEnv.CITY_KV.get("204")).toBeNull();
+	});
+
+	it("/me показывает профиль, а пустой чат — подсказку", async () => {
+		expect(await say("/me", 205)).toContain("Я пока ничего о тебе не помню");
+		await say("/city Астана", 205);
+		await say("/age 25", 205);
+		expect(await say("/me", 205)).toBe("📋 Что я о тебе помню:\nГород: Астана\nВозраст: 25");
+	});
+
+	it("/forget удаляет запись чата целиком", async () => {
+		await say("/city Астана", 206);
+		await say("/sex м", 206);
+		expect(await say("/forget", 206)).toBe("Забыл всё, что помнил о тебе");
+		expect(await testEnv.CITY_KV.get("206")).toBeNull();
+		expect(await say("/weather", 206)).toBe("Напиши /city и свой город");
+	});
+
+	it("испорчено одно поле: остальные остаются", async () => {
+		await testEnv.CITY_KV.put(
+			"207",
+			'{"city":"Астана","age":"abc","sex":"?","country":"Казахстан"}',
+		);
+		expect(await say("/me", 207)).toBe("📋 Что я о тебе помню:\nГород: Астана\nСтрана: Казахстан");
+		expect(await say("/weather", 207)).toBe("🌤 Астана: -7.5 °C, ветер 12 км/ч");
+		// Любая команда переписывает запись целиком, и испорченные поля пропадают
+		await say("/age 30", 207);
+		expect(await testEnv.CITY_KV.get("207", "json")).toEqual({
+			city: "Астана",
+			age: 30,
+			country: "Казахстан",
+		});
 	});
 
 	it("город одного чата не виден другому", async () => {

@@ -30,25 +30,60 @@ export interface BotContext {
 	memory: KVNamespace;
 }
 
-// Настройки одного чата. Лежат в KV под ключом «id чата»
+// ---------- Память чата (KV) ----------
+
+// Настройки одного чата. Лежат в KV под ключом «id чата». Все поля необязательные:
+// пользователь может задать только часть из них.
 export interface ChatSettings {
-	city: string;
+	city?: string;
+	age?: number;
+	country?: string;
+	sex?: "м" | "ж";
 }
 
-const MAX_CITY_LENGTH = 100;
+const MAX_TEXT_LENGTH = 100;
+const MIN_AGE = 1;
+const MAX_AGE = 120;
 const NO_CITY = "Напиши /city и свой город";
 
-async function loadSettings(bot: BotContext, chatId: number): Promise<ChatSettings | null> {
-	// В KV может лежать что угодно: не JSON, пустое значение, объект без поля city.
-	// Любую порчу считаем «города нет», чтобы бот попросил /city, а не молчал.
+// Проверки отдельных полей. Возвращают значение, если оно подходит, иначе undefined.
+// Ими проверяется и то, что пользователь написал, и то, что лежит в KV.
+const validText = (value: unknown) =>
+	typeof value === "string" && value.length > 0 && value.length <= MAX_TEXT_LENGTH
+		? value
+		: undefined;
+const validAge = (value: unknown) =>
+	typeof value === "number" && Number.isInteger(value) && value >= MIN_AGE && value <= MAX_AGE
+		? value
+		: undefined;
+const validSex = (value: unknown) => (value === "м" || value === "ж" ? value : undefined);
+
+// Из того, что лежит в KV, берём только подходящие поля: плохое поле отбрасывается,
+// остальные остаются. Не объект (null, число, строка, массив) — настроек нет.
+function cleanSettings(value: unknown): ChatSettings {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return {};
+	const raw = value as Record<string, unknown>;
+	const settings: ChatSettings = {};
+	const city = validText(raw["city"]);
+	if (city) settings.city = city;
+	const age = validAge(raw["age"]);
+	if (age) settings.age = age;
+	const country = validText(raw["country"]);
+	if (country) settings.country = country;
+	const sex = validSex(raw["sex"]);
+	if (sex) settings.sex = sex;
+	return settings;
+}
+
+async function loadSettings(bot: BotContext, chatId: number): Promise<ChatSettings> {
+	// В KV может лежать что угодно: не JSON, пустое значение, объект без нужных полей.
+	// Любую порчу считаем «настроек нет», чтобы бот попросил команду, а не молчал.
 	// В лог идёт только факт порчи: без ключа (это id чата) и без содержимого.
-	const settings = await bot.memory
-		.get<Partial<ChatSettings> | null>(String(chatId), "json")
-		.catch(() => {
-			console.warn({ event: "settings_invalid" });
-			return null;
-		});
-	return typeof settings?.city === "string" && settings.city ? { city: settings.city } : null;
+	const stored = await bot.memory.get<unknown>(String(chatId), "json").catch(() => {
+		console.warn({ event: "settings_invalid" });
+		return null;
+	});
+	return cleanSettings(stored);
 }
 
 async function saveSettings(
@@ -57,6 +92,129 @@ async function saveSettings(
 	settings: ChatSettings,
 ): Promise<void> {
 	await bot.memory.put(String(chatId), JSON.stringify(settings));
+}
+
+// Команды, которые задают по одному полю: «/age 25», «/country Казахстан» и так далее
+interface FieldCommand {
+	command: string;
+	key: keyof ChatSettings;
+	label: string; // «Запомнил <label>: значение»
+	ask: string; // команда без значения
+	invalid: string; // значение не подошло
+	hint?: string; // добавка к подтверждению
+	parse: (raw: string) => ChatSettings | undefined;
+}
+
+const tooLong = `Слишком длинное название: не больше ${MAX_TEXT_LENGTH} символов`;
+
+const FIELD_COMMANDS: FieldCommand[] = [
+	{
+		command: "city",
+		key: "city",
+		label: "город",
+		ask: NO_CITY,
+		invalid: tooLong,
+		hint: "Теперь /weather покажет погоду.",
+		parse: (raw) => {
+			const city = validText(raw);
+			return city ? { city } : undefined;
+		},
+	},
+	{
+		command: "age",
+		key: "age",
+		label: "возраст",
+		ask: "Напиши /age и свой возраст, например /age 25",
+		invalid: `Возраст — целое число от ${MIN_AGE} до ${MAX_AGE}`,
+		parse: (raw) => {
+			// Только цифры: «25» подходит, «25.5», «-3» и «abc» нет
+			const age = validAge(/^\d{1,3}$/.test(raw) ? Number(raw) : undefined);
+			return age ? { age } : undefined;
+		},
+	},
+	{
+		command: "country",
+		key: "country",
+		label: "страну",
+		ask: "Напиши /country и свою страну",
+		invalid: tooLong,
+		parse: (raw) => {
+			const country = validText(raw);
+			return country ? { country } : undefined;
+		},
+	},
+	{
+		command: "sex",
+		key: "sex",
+		label: "пол",
+		ask: "Напиши /sex м или /sex ж",
+		invalid: "Допустимо только «м» или «ж»",
+		parse: (raw) => {
+			const sex = validSex(raw.toLowerCase());
+			return sex ? { sex } : undefined;
+		},
+	},
+];
+
+// «/city Астана» → «Астана»; «/city» → ""; другая команда → undefined.
+// В группах Telegram может добавить имя бота: «/city@my_bot Астана».
+function commandArgument(text: string, command: string): string | undefined {
+	const match = new RegExp(`^/${command}(?:@\\w+)?(?:\\s+([\\s\\S]*))?$`, "i").exec(text);
+	return match ? (match[1] ?? "").trim().replace(/\s+/g, " ") : undefined;
+}
+
+function describeSettings(settings: ChatSettings): string {
+	const lines = [
+		["Город", settings.city],
+		["Возраст", settings.age],
+		["Страна", settings.country],
+		["Пол", settings.sex],
+	].flatMap(([name, value]) => (value === undefined ? [] : [`${name}: ${value}`]));
+	return lines.length
+		? ["📋 Что я о тебе помню:", ...lines].join("\n")
+		: "Я пока ничего о тебе не помню. Напиши /city, /age, /country или /sex";
+}
+
+// Команды, связанные с памятью. Возвращает true, если сообщение было такой командой.
+async function handleSettingsCommand(
+	bot: BotContext,
+	chatId: number,
+	text: string,
+): Promise<boolean> {
+	for (const field of FIELD_COMMANDS) {
+		const raw = commandArgument(text, field.command);
+		if (raw === undefined) continue;
+		if (!raw) {
+			await sendMessage(bot, chatId, field.ask);
+			return true;
+		}
+		const patch = field.parse(raw);
+		if (!patch) {
+			await sendMessage(bot, chatId, field.invalid);
+			return true;
+		}
+		// KV не умеет менять часть записи: читаем всю, дополняем и пишем целиком
+		await saveSettings(bot, chatId, { ...(await loadSettings(bot, chatId)), ...patch });
+		const reply = `Запомнил ${field.label}: ${String(patch[field.key])}.`;
+		await sendMessage(bot, chatId, field.hint ? `${reply} ${field.hint}` : reply);
+		return true;
+	}
+
+	if (commandArgument(text, "me") !== undefined) {
+		await sendMessage(bot, chatId, describeSettings(await loadSettings(bot, chatId)));
+		return true;
+	}
+	if (commandArgument(text, "forget") !== undefined) {
+		await bot.memory.delete(String(chatId));
+		await sendMessage(bot, chatId, "Забыл всё, что помнил о тебе");
+		return true;
+	}
+	if (/^\/weather(?:@\w+)?$/i.test(text)) {
+		const { city } = await loadSettings(bot, chatId);
+		await sendMessage(bot, chatId, city ? await weatherByCity(city) : NO_CITY);
+		return true;
+	}
+	return false;
 }
 
 // Сколько городов можно сравнить за раз: у worker ограничено число запросов наружу
@@ -102,6 +260,11 @@ export const COMMANDS = [
 	{ command: "menu", description: "Меню с вариантами Promise" },
 	{ command: "city", description: "Запомнить твой город: /city Астана" },
 	{ command: "weather", description: "Погода в запомненном городе" },
+	{ command: "age", description: "Запомнить возраст: /age 25" },
+	{ command: "country", description: "Запомнить страну: /country Казахстан" },
+	{ command: "sex", description: "Запомнить пол: /sex м или /sex ж" },
+	{ command: "me", description: "Что я о тебе помню" },
+	{ command: "forget", description: "Забыть всё, что я о тебе помню" },
 	{ command: "ask", description: "Вопрос Да/Нет (withResolvers)" },
 	{ command: "help", description: "Что умеет бот" },
 ];
@@ -112,6 +275,8 @@ const HELP =
 	"А ещё я понимаю обычные сообщения:\n" +
 	"• напиши город, например «Москва» — пришлю погоду\n" +
 	"• /city Астана — запомню твой город, а /weather покажет там погоду\n" +
+	"• /age, /country, /sex — запомню возраст, страну и пол (м или ж)\n" +
+	"• /me — что я о тебе помню, /forget — забыть всё\n" +
 	"• «курс» — курс доллара от самого быстрого источника\n" +
 	"• «сравни Москва Париж Лондон» — погода сразу в нескольких городах\n" +
 	"• отправь геопозицию 📍 — погода в твоей точке\n" +
@@ -407,29 +572,7 @@ async function handleMessage(bot: BotContext, msg: TgMessage): Promise<void> {
 		await askQuestion(bot, chatId);
 		return;
 	}
-	// «/city Астана» (в группах Telegram может добавить имя бота: «/city@my_bot Астана»)
-	const cityCommand = /^\/city(?:@\w+)?(?:\s+([\s\S]*))?$/i.exec(text);
-	if (cityCommand) {
-		const city = (cityCommand[1] ?? "").trim().replace(/\s+/g, " ");
-		if (!city) {
-			await sendMessage(bot, chatId, NO_CITY);
-		} else if (city.length > MAX_CITY_LENGTH) {
-			await sendMessage(
-				bot,
-				chatId,
-				`Слишком длинное название: не больше ${MAX_CITY_LENGTH} символов`,
-			);
-		} else {
-			await saveSettings(bot, chatId, { city });
-			await sendMessage(bot, chatId, `Запомнил город: ${city}. Теперь /weather покажет погоду.`);
-		}
-		return;
-	}
-	if (/^\/weather(?:@\w+)?$/i.test(text)) {
-		const settings = await loadSettings(bot, chatId);
-		await sendMessage(bot, chatId, settings ? await weatherByCity(settings.city) : NO_CITY);
-		return;
-	}
+	if (await handleSettingsCommand(bot, chatId, text)) return;
 	if (lower.startsWith("/")) {
 		await sendMessage(bot, chatId, "Не знаю такую команду. Попробуй /menu", MENU);
 		return;

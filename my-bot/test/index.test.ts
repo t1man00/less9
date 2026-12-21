@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 // Ненастоящий токен: настоящий в тестах не нужен, запросы наружу подменяются
 const TOKEN = "111:test-token";
-const testEnv = env as { TELEGRAM_BOT_TOKEN?: string };
+const testEnv = env as { TELEGRAM_BOT_TOKEN?: string; CITY_KV: KVNamespace };
 
 interface TelegramCall {
 	method: string;
@@ -23,6 +23,13 @@ function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Response {
 			getWebhookInfo: { url: "https://example.com/webhook", pending_update_count: 0 },
 		};
 		return Response.json({ ok: true, result: results[method] ?? true });
+	}
+	if (url.startsWith("https://geocoding-api.open-meteo.com/")) {
+		const name = new URL(url).searchParams.get("name") ?? "";
+		return Response.json({ results: [{ name, latitude: 51.1, longitude: 71.4 }] });
+	}
+	if (url.startsWith("https://api.open-meteo.com/")) {
+		return Response.json({ current: { time: "t", temperature_2m: -7.5, wind_speed_10m: 12 } });
 	}
 	if (url.includes("open.er-api.com")) {
 		return Response.json({ result: "success", rates: { KZT: 450, EUR: 0.9, RUB: 90 } });
@@ -45,7 +52,10 @@ async function sendUpdate(update: object, secret?: string): Promise<Response> {
 	});
 }
 
-const message = (text: string) => ({ update_id: 1, message: { chat: { id: 42 }, text } });
+const message = (text: string, chatId = 42) => ({
+	update_id: 1,
+	message: { chat: { id: chatId }, text },
+});
 
 function sentTexts(): string[] {
 	return calls.filter((c) => c.method === "sendMessage").map((c) => String(c.body.text));
@@ -111,6 +121,34 @@ describe("с секретом", () => {
 		const box = exports.QuestionBox.getByName("timeout-test");
 		expect(await box.waitForAnswer("q1", 20)).toBeNull();
 		expect(await box.answer("q1", true)).toBe(false);
+	});
+
+	it("/weather без города просит написать /city", async () => {
+		await sendUpdate(message("/weather", 101));
+		await vi.waitFor(() => expect(sentTexts()).toEqual(["Напиши /city и свой город"]));
+	});
+
+	it("/city без названия тоже просит написать город", async () => {
+		await sendUpdate(message("/city", 102));
+		await vi.waitFor(() => expect(sentTexts()).toEqual(["Напиши /city и свой город"]));
+		expect(await testEnv.CITY_KV.get("102")).toBeNull();
+	});
+
+	it("/city сохраняет город в KV, а /weather берёт его оттуда", async () => {
+		await sendUpdate(message("/city  Астана ", 103));
+		await vi.waitFor(() => expect(sentTexts()[0]).toContain("Запомнил город: Астана"));
+		// Ключ — id чата, значение — JSON вида { city }
+		expect(await testEnv.CITY_KV.get("103")).toBe(JSON.stringify({ city: "Астана" }));
+
+		await sendUpdate(message("/weather", 103));
+		await vi.waitFor(() => expect(sentTexts()[1]).toBe("🌤 Астана: -7.5 °C, ветер 12 км/ч"));
+	});
+
+	it("город одного чата не виден другому", async () => {
+		await sendUpdate(message("/city Москва", 104));
+		await vi.waitFor(() => expect(sentTexts()).toHaveLength(1));
+		await sendUpdate(message("/weather", 105));
+		await vi.waitFor(() => expect(sentTexts()[1]).toBe("Напиши /city и свой город"));
 	});
 
 	it("/setup подключает webhook на свой адрес и не раскрывает токен", async () => {

@@ -1,4 +1,4 @@
-import { defineConfig, exports } from "cf/config";
+import { bindings, defineConfig, exports } from "cf/config";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
 export default defineConfig({
@@ -19,6 +19,11 @@ export default defineConfig({
 			traces: { enabled: false },
 			// Issues: группирует ошибки и ответы 5xx
 			issues: { enabled: true },
+		},
+		// Память бота: город каждого чата. ID namespace не секрет (создан командой
+		// `npx cf kv namespaces create --title my-bot-memory`)
+		env: {
+			CITY_KV: bindings.kv({ id: "aef2b23051894bda9991fe3d4d688a64" }),
 		},
 		// Отдельные адреса для версий боту не нужны
 		previewUrls: false,

@@ -26,6 +26,29 @@ export interface Questions {
 export interface BotContext {
 	telegram: CallTelegram;
 	questions: (chatId: number) => Questions;
+	// Память бота (Workers KV): ключ — id чата, значение — ChatSettings в JSON
+	memory: KVNamespace;
+}
+
+// Настройки одного чата. Лежат в KV под ключом «id чата»
+export interface ChatSettings {
+	city: string;
+}
+
+const MAX_CITY_LENGTH = 100;
+const NO_CITY = "Напиши /city и свой город";
+
+async function loadSettings(bot: BotContext, chatId: number): Promise<ChatSettings | null> {
+	const settings = await bot.memory.get<Partial<ChatSettings>>(String(chatId), "json");
+	return typeof settings?.city === "string" && settings.city ? { city: settings.city } : null;
+}
+
+async function saveSettings(
+	bot: BotContext,
+	chatId: number,
+	settings: ChatSettings,
+): Promise<void> {
+	await bot.memory.put(String(chatId), JSON.stringify(settings));
 }
 
 // Сколько городов можно сравнить за раз: у worker ограничено число запросов наружу
@@ -69,6 +92,8 @@ const MENU: Keyboard = {
 
 export const COMMANDS = [
 	{ command: "menu", description: "Меню с вариантами Promise" },
+	{ command: "city", description: "Запомнить твой город: /city Астана" },
+	{ command: "weather", description: "Погода в запомненном городе" },
 	{ command: "ask", description: "Вопрос Да/Нет (withResolvers)" },
 	{ command: "help", description: "Что умеет бот" },
 ];
@@ -78,6 +103,7 @@ const HELP =
 	"Жми кнопки — каждая показывает один вариант Promise на живых данных (погода и курсы валют).\n\n" +
 	"А ещё я понимаю обычные сообщения:\n" +
 	"• напиши город, например «Москва» — пришлю погоду\n" +
+	"• /city Астана — запомню твой город, а /weather покажет там погоду\n" +
 	"• «курс» — курс доллара от самого быстрого источника\n" +
 	"• «сравни Москва Париж Лондон» — погода сразу в нескольких городах\n" +
 	"• отправь геопозицию 📍 — погода в твоей точке\n" +
@@ -371,6 +397,29 @@ async function handleMessage(bot: BotContext, msg: TgMessage): Promise<void> {
 	}
 	if (lower.startsWith("/ask")) {
 		await askQuestion(bot, chatId);
+		return;
+	}
+	// «/city Астана» (в группах Telegram может добавить имя бота: «/city@my_bot Астана»)
+	const cityCommand = /^\/city(?:@\w+)?(?:\s+([\s\S]*))?$/i.exec(text);
+	if (cityCommand) {
+		const city = (cityCommand[1] ?? "").trim().replace(/\s+/g, " ");
+		if (!city) {
+			await sendMessage(bot, chatId, NO_CITY);
+		} else if (city.length > MAX_CITY_LENGTH) {
+			await sendMessage(
+				bot,
+				chatId,
+				`Слишком длинное название: не больше ${MAX_CITY_LENGTH} символов`,
+			);
+		} else {
+			await saveSettings(bot, chatId, { city });
+			await sendMessage(bot, chatId, `Запомнил город: ${city}. Теперь /weather покажет погоду.`);
+		}
+		return;
+	}
+	if (/^\/weather(?:@\w+)?$/i.test(text)) {
+		const settings = await loadSettings(bot, chatId);
+		await sendMessage(bot, chatId, settings ? await weatherByCity(settings.city) : NO_CITY);
 		return;
 	}
 	if (lower.startsWith("/")) {

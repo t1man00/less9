@@ -49,6 +49,7 @@ async function handleWebhook(
 		telegram: createTelegram(token),
 		// Один объект на чат
 		questions: (chatId) => ctx.exports.QuestionBox.getByName(String(chatId)),
+		memory: (env as { CITY_KV: KVNamespace }).CITY_KV,
 	};
 
 	// В логи пишем только тип события и время: без текста сообщений и номеров чатов
